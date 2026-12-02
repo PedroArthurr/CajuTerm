@@ -443,12 +443,12 @@ async function bootstrap(): Promise<void> {
 
   let activeSettings: AppSettings = bundle.settings;
 
-  /** `cd` no painel ativo; com programa em primeiro plano (claude, vim...) abre nova aba no caminho. */
+  /** `cd` no painel ativo; com programa em primeiro plano (claude, agy, vim...) abre nova aba no caminho. */
   const cdActivePane = async (path: string): Promise<void> => {
     const pane = workspace.getActivePane();
     if (!pane) return;
     if ((await pane.changeDirectory(path)) === 'busy') {
-      void workspace.createTab(undefined, path);
+      void workspace.createTab(pane.profile, path);
       showAppToast(t('paths.busyNewTab', lang()));
     }
   };
@@ -875,7 +875,11 @@ async function bootstrap(): Promise<void> {
   const renderPathsDropdown = async () => {
     const menu = document.getElementById('paths-dropdown');
     if (!menu) return;
-    quickPaths = await listQuickPaths().catch(() => quickPaths);
+    const [nextPaths, paneBusy] = await Promise.all([
+      listQuickPaths().catch(() => quickPaths),
+      workspace.getActivePane()?.isBusy().catch(() => false) ?? Promise.resolve(false),
+    ]);
+    quickPaths = nextPaths;
     if (!isPopoverShown(menu)) return;
     const l = lang();
     menu.innerHTML = '';
@@ -926,7 +930,9 @@ async function bootstrap(): Promise<void> {
         const mainBtn = document.createElement('button');
         mainBtn.type = 'button';
         mainBtn.className = 'paths-main-btn';
-        mainBtn.title = `cd "${entry.path}"`;
+        mainBtn.title = paneBusy
+          ? t('paths.newTabTitle', l, { path: entry.path })
+          : `cd "${entry.path}"`;
         const labelEl = document.createElement('span');
         labelEl.className = 'paths-main-label';
         labelEl.textContent = `📁 ${entry.label}`;

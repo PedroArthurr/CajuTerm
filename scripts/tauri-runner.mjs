@@ -49,6 +49,8 @@ function hasMsvcBuildTools() {
 function unlockRunningBinaries() {
   if (process.platform !== 'win32') return;
 
+  const lockedCandidates = ['cajuterm.exe', 'conpty.dll', 'OpenConsole.exe'];
+
   for (const profile of ['release', 'debug']) {
     const dir = path.resolve('src-tauri', 'target', profile);
     if (!fs.existsSync(dir)) continue;
@@ -56,7 +58,7 @@ function unlockRunningBinaries() {
     // Limpa cópias antigas que já não estão mais em execução
     try {
       for (const entry of fs.readdirSync(dir)) {
-        if (/^cajuterm\.old.*\.exe$/i.test(entry)) {
+        if (/^(?:cajuterm|conpty|OpenConsole)\.old-.*\.(?:exe|dll)$/i.test(entry)) {
           try {
             fs.unlinkSync(path.join(dir, entry));
           } catch {
@@ -68,21 +70,25 @@ function unlockRunningBinaries() {
       // Ignora erro de listagem
     }
 
-    const exePath = path.join(dir, 'cajuterm.exe');
-    if (!fs.existsSync(exePath)) continue;
+    for (const fileName of lockedCandidates) {
+      const filePath = path.join(dir, fileName);
+      if (!fs.existsSync(filePath)) continue;
 
-    try {
-      const fd = fs.openSync(exePath, 'r+');
-      fs.closeSync(fd);
-    } catch (err) {
-      const code = err && typeof err === 'object' ? err.code : '';
-      if (code === 'EACCES' || code === 'EPERM' || code === 'EBUSY') {
-        const backupPath = path.join(dir, `cajuterm.old-${Date.now()}.exe`);
-        try {
-          fs.renameSync(exePath, backupPath);
-          console.log(`[CajuTerm] Binário em uso movido para ${path.basename(backupPath)} para permitir o build.`);
-        } catch (renameErr) {
-          console.warn(`[CajuTerm] Não foi possível liberar ${exePath} (feche o app aberto): ${renameErr.message}`);
+      try {
+        const fd = fs.openSync(filePath, 'r+');
+        fs.closeSync(fd);
+      } catch (err) {
+        const code = err && typeof err === 'object' ? err.code : '';
+        if (code === 'EACCES' || code === 'EPERM' || code === 'EBUSY') {
+          const ext = path.extname(fileName);
+          const base = path.basename(fileName, ext);
+          const backupPath = path.join(dir, `${base}.old-${Date.now()}${ext}`);
+          try {
+            fs.renameSync(filePath, backupPath);
+            console.log(`[CajuTerm] Binário em uso movido para ${path.basename(backupPath)} para permitir o build.`);
+          } catch (renameErr) {
+            console.warn(`[CajuTerm] Não foi possível liberar ${filePath} (feche o app aberto): ${renameErr.message}`);
+          }
         }
       }
     }

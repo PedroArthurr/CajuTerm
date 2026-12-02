@@ -506,7 +506,13 @@ fn shell_has_child(shell_pid: u32) -> bool {
     const IGNORED: [&str; 2] = ["conhost.exe", "openconsole.exe"];
 
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut snap = INVALID_HANDLE_VALUE;
+        for _ in 0..3 {
+            snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE {
+                break;
+            }
+        }
         if snap == INVALID_HANDLE_VALUE {
             return false;
         }

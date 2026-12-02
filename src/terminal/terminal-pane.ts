@@ -383,6 +383,11 @@ export class TerminalPane {
     // Menu de contexto direito (Copiar / Colar)
     this.element.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
+      // Com mouse tracking ativo (ex.: Claude Code fullscreen), xterm já enviou o clique direito ao app;
+      // colar aqui também duplicaria o texto. Shift+botão direito força a ação local do terminal.
+      if (this.terminal.modes.mouseTrackingMode !== 'none' && !ev.shiftKey) {
+        return;
+      }
       if (this.terminal.hasSelection()) {
         const text = this.terminal.getSelection();
         if (text) {
@@ -1370,20 +1375,39 @@ export class TerminalPane {
   }
 
   /**
+   * `true` quando há sessão interativa/programa em primeiro plano (Claude Code, Agy, vim, ssh...).
+   * Combina sinais do terminal (alt-screen / mouse tracking — funciona também no WSL) com a árvore de processos.
+   */
+  public async isBusy(): Promise<boolean> {
+    if (this.disposed || this.exited || this.ptyId === null) return false;
+    if (
+      this.terminal.buffer.active.type === 'alternate' ||
+      this.terminal.modes.mouseTrackingMode !== 'none'
+    ) {
+      return true;
+    }
+    const shellLower = this.profile.shell.toLowerCase();
+    if (/\b(?:claude|agy)(?:\.exe|\.cmd|\.ps1)?\b/.test(shellLower)) {
+      return true;
+    }
+    if (!shellLower.includes('wsl')) {
+      return ptyHasChild(this.ptyId);
+    }
+    return false;
+  }
+
+  /**
    * Injeta `cd` no shell. Retorna 'busy' sem escrever nada se há programa em primeiro plano
-   * (claude, vim, ssh...): o texto viraria entrada desse programa, não comando do shell.
+   * (claude, agy, vim, ssh...): o texto viraria entrada desse programa, não comando do shell.
    */
   public async changeDirectory(targetPath: string): Promise<'sent' | 'busy' | 'unavailable'> {
     if (this.disposed || this.exited || this.ptyId === null) return 'unavailable';
     const winPath = targetPath.replace(/\//g, '\\');
     const shellLower = this.profile.shell.toLowerCase();
+    const ptyId = this.ptyId;
 
-    // wsl.exe: processos Linux não aparecem na árvore do Windows; mantém injeção direta
-    if (!shellLower.includes('wsl')) {
-      const ptyId = this.ptyId;
-      if (await ptyHasChild(ptyId)) return 'busy';
-      if (this.disposed || this.exited || this.ptyId !== ptyId) return 'unavailable';
-    }
+    if (await this.isBusy()) return 'busy';
+    if (this.disposed || this.exited || this.ptyId !== ptyId) return 'unavailable';
 
     let cmd: string;
     if (shellLower.includes('cmd')) {

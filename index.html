@@ -56,30 +56,11 @@
         <div id="tabs-bar" class="tabs-bar" role="tablist" data-tauri-drag-region></div>
 
         <div class="titlebar-actions">
-          <div class="paths-dropdown-wrap">
-            <button type="button" id="btn-paths-menu" class="tb-btn" aria-haspopup="true" aria-expanded="false" title="Atalhos de Pastas (Paths)" aria-label="Atalhos de Pastas">📁</button>
-            <div id="paths-dropdown" class="paths-dropdown hidden"></div>
-          </div>
-          <div class="snippets-dropdown-wrap">
-            <button type="button" id="btn-snippets-menu" class="tb-btn" aria-haspopup="true" aria-expanded="false" title="Snippets CLI & Comandos / (AGY & Claude)" aria-label="Snippets e Comandos Slash">⚡</button>
-            <div id="snippets-dropdown" class="snippets-dropdown hidden"></div>
-          </div>
-          <div class="sounds-dropdown-wrap">
-            <button type="button" id="btn-sounds-menu" class="tb-btn" aria-haspopup="true" aria-expanded="false" title="Efeitos de Som & Reações" aria-label="Efeitos de Som e Reações">🔊</button>
-            <div id="sounds-dropdown" class="sounds-dropdown hidden"></div>
-          </div>
           <button type="button" id="btn-new-tab" class="tb-btn" title="Nova Aba (Ctrl+Shift+T)" aria-label="Nova Aba">+</button>
           <div class="profile-dropdown-wrap">
             <button type="button" id="btn-profile-menu" class="tb-btn tb-btn-small" aria-haspopup="true" aria-expanded="false" title="Escolher Perfil" aria-label="Escolher Perfil">▾</button>
             <div id="profile-dropdown" class="profile-dropdown hidden"></div>
           </div>
-          <button type="button" id="btn-split-v" class="tb-btn" title="Split Vertical (Alt+Shift+D)" aria-label="Split Vertical">⫼</button>
-          <button type="button" id="btn-split-h" class="tb-btn" title="Split Horizontal (Alt+Shift+E)" aria-label="Split Horizontal">⫿</button>
-          <button type="button" id="btn-close-split" class="tb-btn" title="Fechar Divisão (Alt+Shift+W)" aria-label="Fechar Divisão">⊟</button>
-          <button type="button" id="btn-search" class="tb-btn" title="Buscar (Ctrl+Shift+F)" aria-label="Buscar">⌕</button>
-          <button type="button" id="btn-palette" class="tb-btn" title="Paleta de Comandos (Ctrl+Shift+P)" aria-label="Paleta de Comandos">⌘</button>
-          <button type="button" id="btn-always-on-top" class="tb-btn" title="Sempre no Topo (Ctrl+Shift+A)" aria-label="Sempre no Topo">📌</button>
-          <button type="button" id="btn-settings" class="tb-btn" title="Configurações (Ctrl+,)" aria-label="Configurações">⚙</button>
         </div>
 
         <div class="window-controls">
@@ -114,15 +95,38 @@
       <!-- Dock de Snippets sempre visível + Barra inferior dos mais usados -->
       <section id="snippets-dock" class="snippets-dock" aria-label="Barra de Snippets"></section>
 
-      <!-- Barra de status inferior discreta -->
+      <!-- Barra de status inferior + controles e configurações -->
       <footer id="statusbar" class="statusbar">
         <span id="status-profile" class="status-pill">PowerShell</span>
         <span id="status-dims" class="status-pill">80×24</span>
         <span id="status-theme" class="status-pill">Caju Cyberpunk</span>
-        <span class="status-spacer"></span>
         <span id="status-sound" class="status-pill">SFX ON</span>
         <span id="status-fps" class="status-pill">60 FPS</span>
         <span id="status-effects" class="status-pill status-glow">FX ON</span>
+        <span class="status-spacer"></span>
+        <div class="statusbar-actions">
+          <div class="paths-dropdown-wrap">
+            <button type="button" id="btn-paths-menu" class="tb-btn sb-btn" aria-haspopup="true" aria-expanded="false" title="Atalhos de Pastas (Paths)" aria-label="Atalhos de Pastas">📁</button>
+            <div id="paths-dropdown" class="paths-dropdown hidden"></div>
+          </div>
+          <div class="snippets-dropdown-wrap">
+            <button type="button" id="btn-snippets-menu" class="tb-btn sb-btn" aria-haspopup="true" aria-expanded="false" title="Snippets CLI & Comandos / (AGY & Claude)" aria-label="Snippets e Comandos Slash">⚡</button>
+            <div id="snippets-dropdown" class="snippets-dropdown hidden"></div>
+          </div>
+          <div class="sounds-dropdown-wrap">
+            <button type="button" id="btn-sounds-menu" class="tb-btn sb-btn" aria-haspopup="true" aria-expanded="false" title="Efeitos de Som & Reações" aria-label="Efeitos de Som e Reações">🔊</button>
+            <div id="sounds-dropdown" class="sounds-dropdown hidden"></div>
+          </div>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <button type="button" id="btn-split-v" class="tb-btn sb-btn" title="Split Vertical (Alt+Shift+D)" aria-label="Split Vertical">⫼</button>
+          <button type="button" id="btn-split-h" class="tb-btn sb-btn" title="Split Horizontal (Alt+Shift+E)" aria-label="Split Horizontal">⫿</button>
+          <button type="button" id="btn-close-split" class="tb-btn sb-btn" title="Fechar Divisão (Alt+Shift+W)" aria-label="Fechar Divisão">⊟</button>
+          <span class="sb-sep" aria-hidden="true"></span>
+          <button type="button" id="btn-search" class="tb-btn sb-btn" title="Buscar (Ctrl+Shift+F)" aria-label="Buscar">⌕</button>
+          <button type="button" id="btn-palette" class="tb-btn sb-btn" title="Paleta de Comandos (Ctrl+Shift+P)" aria-label="Paleta de Comandos">⌘</button>
+          <button type="button" id="btn-always-on-top" class="tb-btn sb-btn" title="Sempre no Topo (Ctrl+Shift+A)" aria-label="Sempre no Topo">📌</button>
+          <button type="button" id="btn-settings" class="tb-btn sb-btn" title="Configurações (Ctrl+,)" aria-label="Configurações">⚙</button>
+        </div>
       </footer>
     </div>
 
