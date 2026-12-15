@@ -302,6 +302,18 @@ impl PtyManager {
         Ok(pid.map(shell_has_child).unwrap_or(false))
     }
 
+    /// Lista nomes únicos (em minúsculas) dos processos descendentes do shell (até profundidade 4).
+    pub fn child_processes(&self, id: u32) -> Result<Vec<String>, String> {
+        let pid = {
+            let guard = self.sessions.lock();
+            guard
+                .get(&id)
+                .ok_or_else(|| format!("Sessão PTY {id} não encontrada"))?
+                .pid
+        };
+        Ok(pid.map(shell_descendant_names).unwrap_or_default())
+    }
+
     /// Encerra explicitamente a sessão PTY e mata o processo filho (sem evento `exit`).
     pub fn kill(&self, id: u32) -> Result<(), String> {
         let session = self.sessions.lock().remove(&id);
@@ -546,6 +558,82 @@ fn shell_has_child(_shell_pid: u32) -> bool {
     false
 }
 
+/// Coleta nomes únicos (minúsculas) dos descendentes de `shell_pid` (BFS até profundidade 4).
+#[cfg(windows)]
+fn shell_descendant_names(shell_pid: u32) -> Vec<String> {
+    use std::collections::{BTreeSet, HashMap, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    const IGNORED: [&str; 2] = ["conhost.exe", "openconsole.exe"];
+
+    let mut children_by_parent: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    unsafe {
+        let mut snap = INVALID_HANDLE_VALUE;
+        for _ in 0..3 {
+            snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE {
+                break;
+            }
+        }
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut ok = Process32FirstW(snap, &mut entry) != 0;
+        while ok {
+            if entry.th32ProcessID != 0 && entry.th32ParentProcessID != entry.th32ProcessID {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if !IGNORED.contains(&name.as_str()) {
+                    children_by_parent
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push((entry.th32ProcessID, name));
+                }
+            }
+            ok = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+
+    let mut names = BTreeSet::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(shell_pid);
+    queue.push_back((shell_pid, 0u8));
+
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        if let Some(kids) = children_by_parent.get(&pid) {
+            for (kid_pid, name) in kids {
+                names.insert(name.clone());
+                if visited.insert(*kid_pid) {
+                    queue.push_back((*kid_pid, depth + 1));
+                }
+            }
+        }
+    }
+
+    names.into_iter().collect()
+}
+
+#[cfg(not(windows))]
+fn shell_descendant_names(_shell_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::extract_valid_utf8;
@@ -576,5 +664,20 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(!super::shell_has_child(child.id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_descendant_process_names() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "5", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let names = super::shell_descendant_names(me);
+        assert!(names.iter().any(|n| n == "ping.exe"), "expected ping.exe in {names:?}");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

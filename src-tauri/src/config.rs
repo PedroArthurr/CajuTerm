@@ -177,6 +177,86 @@ pub struct ProfileConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct VibeConfig {
+    pub agent_badges: bool,
+    pub notify_on_agent_done: bool,
+    pub notify_on_approval: bool,
+    pub drop_prefix_at_for_agents: bool,
+    pub git_hud_enabled: bool,
+    pub detect_localhost_preview: bool,
+}
+
+impl Default for VibeConfig {
+    fn default() -> Self {
+        Self {
+            agent_badges: true,
+            notify_on_agent_done: true,
+            notify_on_approval: true,
+            drop_prefix_at_for_agents: true,
+            git_hud_enabled: true,
+            detect_localhost_preview: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum RecipeNode {
+    Leaf {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Split {
+        direction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio: Option<f32>,
+        first: Box<RecipeNode>,
+        second: Box<RecipeNode>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct WorkspaceRecipe {
+    pub id: String,
+    pub name: String,
+    pub cwd: String,
+    pub layout: RecipeNode,
+    #[serde(default)]
+    pub auto_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_branch: Option<String>,
+}
+
+impl Default for WorkspaceRecipe {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            cwd: "~".to_string(),
+            layout: RecipeNode::Leaf {
+                profile_id: None,
+                command: None,
+                role: Some("shell".to_string()),
+                title: None,
+            },
+            auto_worktree: false,
+            worktree_base_branch: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct KeybindingsConfig {
     pub new_tab: String,
     pub close_tab: String,
@@ -194,6 +274,33 @@ pub struct KeybindingsConfig {
     pub open_settings: String,
     pub toggle_always_on_top: String,
     pub quake_global: String,
+    pub prompt_composer: String,
+    pub send_to_agent: String,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            new_tab: "Ctrl+Shift+T".to_string(),
+            close_tab: "Ctrl+Shift+W".to_string(),
+            next_tab: "Ctrl+Tab".to_string(),
+            prev_tab: "Ctrl+Shift+Tab".to_string(),
+            split_vertical: "Alt+Shift+D".to_string(),
+            split_horizontal: "Alt+Shift+E".to_string(),
+            close_pane: "Alt+Shift+W".to_string(),
+            focus_left: "Alt+ArrowLeft".to_string(),
+            focus_right: "Alt+ArrowRight".to_string(),
+            focus_up: "Alt+ArrowUp".to_string(),
+            focus_down: "Alt+ArrowDown".to_string(),
+            find: "Ctrl+Shift+F".to_string(),
+            command_palette: "Ctrl+Shift+P".to_string(),
+            open_settings: "Ctrl+,".to_string(),
+            toggle_always_on_top: "Ctrl+Shift+A".to_string(),
+            quake_global: "CommandOrControl+Backquote".to_string(),
+            prompt_composer: "Ctrl+Shift+Space".to_string(),
+            send_to_agent: "Ctrl+Shift+G".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +333,8 @@ pub struct AppSettings {
     pub copy_on_select: bool,
     /// Pastas do dock de atalhos. Um item terminando em `/*` lista as subpastas daquele diretório.
     pub quick_paths: Vec<String>,
+    pub vibe: VibeConfig,
+    pub recipes: Vec<WorkspaceRecipe>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -415,26 +524,11 @@ impl Default for AppSettings {
             snippet_usage: HashMap::new(),
             custom_snippets: Vec::new(),
             profiles: default_profiles(),
-            keybindings: KeybindingsConfig {
-                new_tab: "Ctrl+Shift+T".to_string(),
-                close_tab: "Ctrl+Shift+W".to_string(),
-                next_tab: "Ctrl+Tab".to_string(),
-                prev_tab: "Ctrl+Shift+Tab".to_string(),
-                split_vertical: "Alt+Shift+D".to_string(),
-                split_horizontal: "Alt+Shift+E".to_string(),
-                close_pane: "Alt+Shift+W".to_string(),
-                focus_left: "Alt+ArrowLeft".to_string(),
-                focus_right: "Alt+ArrowRight".to_string(),
-                focus_up: "Alt+ArrowUp".to_string(),
-                focus_down: "Alt+ArrowDown".to_string(),
-                find: "Ctrl+Shift+F".to_string(),
-                command_palette: "Ctrl+Shift+P".to_string(),
-                open_settings: "Ctrl+,".to_string(),
-                toggle_always_on_top: "Ctrl+Shift+A".to_string(),
-                quake_global: "CommandOrControl+Backquote".to_string(),
-            },
+            keybindings: KeybindingsConfig::default(),
             copy_on_select: false,
             quick_paths: default_quick_paths(),
+            vibe: VibeConfig::default(),
+            recipes: Vec::new(),
         }
     }
 }
@@ -1139,9 +1233,14 @@ mod tests {
 
     #[test]
     fn old_settings_without_new_fields_still_load() {
-        let s: AppSettings = serde_json::from_str(r#"{"fontSize": 16}"#).unwrap();
+        let s: AppSettings = serde_json::from_str(r#"{"fontSize": 16, "keybindings": {"newTab": "Ctrl+T"}}"#).unwrap();
         assert_eq!(s.font_size, 16.0);
         assert!(!s.copy_on_select);
         assert_eq!(s.quick_paths, default_quick_paths());
+        assert_eq!(s.keybindings.new_tab, "Ctrl+T");
+        assert_eq!(s.keybindings.prompt_composer, "Ctrl+Shift+Space");
+        assert_eq!(s.keybindings.send_to_agent, "Ctrl+Shift+G");
+        assert!(s.vibe.agent_badges);
+        assert!(s.recipes.is_empty());
     }
 }

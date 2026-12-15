@@ -13,6 +13,7 @@ import { t } from '../i18n';
 import type {
   AppSettings,
   CursorScreenPos,
+  PaneRole,
   ProfileConfig,
   ThemeConfig,
 } from '../types';
@@ -28,15 +29,24 @@ export interface TerminalPaneOptions {
   profile: ProfileConfig;
   settings: AppSettings;
   theme: ThemeConfig;
+  role?: PaneRole;
   isAppShortcut: (ev: KeyboardEvent) => boolean;
   onFocus: (pane: TerminalPane) => void;
   onTitleChange: (pane: TerminalPane, title: string) => void;
   onCursorMove: (pane: TerminalPane, pos: CursorScreenPos) => void;
   onTyping: (pane: TerminalPane, pos: CursorScreenPos) => void;
   onDimensionsChange: (pane: TerminalPane, cols: number, rows: number) => void;
+  onCwdChanged?: (pane: TerminalPane, cwd: string) => void;
+  onStreamStart?: (pane: TerminalPane) => void;
   onMessageEnd?: (pane: TerminalPane) => void;
   onBell?: (pane: TerminalPane) => void;
   onErrorDetected?: (pane: TerminalPane) => void;
+  onProgressOsc?: (pane: TerminalPane, state: number, progress: number | null) => void;
+  onApprovalPrompt?: (pane: TerminalPane, snippet: string) => void;
+  onLocalhostUrl?: (pane: TerminalPane, url: string) => void;
+  onPasteImage?: (pane: TerminalPane, base64Png: string) => void;
+  onFirstOutput?: (pane: TerminalPane) => void;
+  onCommandSent?: (pane: TerminalPane, command: string) => void;
   onConfirmCommand?: (pane: TerminalPane, rawInput: string, resolvedCommand: string) => void;
   onSearchResults?: (pane: TerminalPane, r: SearchResultsInfo) => void;
   onConfirmPaste?: (pane: TerminalPane, text: string, proceed: () => void) => void;
@@ -47,6 +57,27 @@ type PaneCursorPos = CursorScreenPos & { hidden?: boolean };
 
 const ANSI_STRIP_RE = /\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ERROR_RE = /(?:^|\s)(?:error|erro|exception|fatal|panic|failed|falha|err!)(?:\s|:|$)/i;
+const APPROVAL_RE = /(?:allow|approve|proceed|confirm|overwrite|continue|do you want to|press enter|\[y\/n\]|\(y\/n\)|yes\/no|permitir|deseja continuar)/i;
+const LOCALHOST_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{2,5})(?:\/[^\s"'<>)\]]*)?/i;
+const PROMPT_CWD_RE = /(?:^|\r|\n)(?:PS\s+)?([A-Za-z]:\\[^>\r\n]*?)>/g;
+
+async function convertBlobToPng(blob: Blob): Promise<Blob> {
+  if (typeof createImageBitmap !== 'function') return blob;
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return blob;
+    ctx.drawImage(bitmap, 0, 0);
+    return await new Promise<Blob>((resolve) => {
+      canvas.toBlob((out) => resolve(out ?? blob), 'image/png');
+    });
+  } finally {
+    bitmap.close();
+  }
+}
 const ACTIVITY_SAMPLE = 2048;
 const PTY_RESIZE_DEBOUNCE_MS = 50;
 const WEBGL_RETRY_MS = 1500;
@@ -160,6 +191,8 @@ export class TerminalPane {
   public ptyId: number | null = null;
   public exited = false;
   public title: string;
+  /** Papel opcional do painel dentro de uma receita Vibecoding. */
+  public role?: PaneRole;
   /** Último diretório reportado pelo shell (OSC 7 / OSC 9;9), ou o cwd do perfil. */
   public cwd: string | null;
 
@@ -181,6 +214,10 @@ export class TerminalPane {
   private streamChunks = 0;
   private idleTimer: number | null = null;
   private lastErrorSoundAt = 0;
+  private lastPlainTail = '';
+  private lastLocalhostUrl = '';
+  private lastLocalhostAt = 0;
+  private firstOutputFired = false;
   private lastMouseOrReportAt = 0;
   private lastKeyboardInputAt = 0;
   private scrollbarEl!: HTMLDivElement;
@@ -233,6 +270,7 @@ export class TerminalPane {
     this.currentSettings = opts.settings;
     this.currentTheme = opts.theme;
     this.title = opts.profile.name;
+    this.role = opts.role;
     this.cwd = opts.profile.cwd || null;
 
     this.element = document.createElement('div');
@@ -416,6 +454,19 @@ export class TerminalPane {
     this.element.addEventListener(
       'paste',
       (ev) => {
+        if (this.opts.onPasteImage && ev.clipboardData?.items) {
+          for (const item of Array.from(ev.clipboardData.items)) {
+            if (item.type.startsWith('image/')) {
+              const file = item.getAsFile();
+              if (file) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                void this.emitImageBlob(file);
+                return;
+              }
+            }
+          }
+        }
         const text = ev.clipboardData?.getData('text/plain') ?? '';
         ev.preventDefault();
         ev.stopPropagation();
@@ -497,15 +548,33 @@ export class TerminalPane {
       this.searchAddon.onDidChangeResults((r) => this.opts.onSearchResults?.(this, r)),
       this.terminal.parser.registerOscHandler(7, (data) => {
         const path = parseOsc7(data);
-        if (path) this.cwd = path;
+        if (path && path !== this.cwd) {
+          this.cwd = path;
+          this.opts.onCwdChanged?.(this, path);
+        }
         return true;
       }),
       this.terminal.parser.registerOscHandler(9, (data) => {
-        // ConEmu / Windows Terminal: OSC 9;9;<cwd>. Outras formas de OSC 9 (notificação/progresso) seguem adiante.
-        if (!data.startsWith('9;')) return false;
-        const path = normalizeWindowsPath(data.slice(2));
-        if (path) this.cwd = path;
-        return true;
+        // ConEmu / Windows Terminal: OSC 9;9;<cwd> ou OSC 9;4;<state>;<progress>
+        if (data.startsWith('9;')) {
+          const path = normalizeWindowsPath(data.slice(2));
+          if (path && path !== this.cwd) {
+            this.cwd = path;
+            this.opts.onCwdChanged?.(this, path);
+          }
+          return true;
+        }
+        if (data.startsWith('4;')) {
+          const parts = data.slice(2).split(';');
+          const state = Number.parseInt(parts[0] ?? '', 10);
+          const progRaw = parts[1] !== undefined ? Number.parseInt(parts[1], 10) : Number.NaN;
+          const progress = Number.isFinite(progRaw) ? Math.max(0, Math.min(100, progRaw)) : null;
+          if (Number.isFinite(state)) {
+            this.opts.onProgressOsc?.(this, state, progress);
+          }
+          return true;
+        }
+        return false;
       }),
       this.terminal.parser.registerOscHandler(133, (data) => {
         if (data === 'A' || data.startsWith('A;')) this.addPromptMarker();
@@ -983,6 +1052,10 @@ export class TerminalPane {
   public writeOutput(data: string): void {
     if (this.disposed) return;
     this.terminal.write(data);
+    if (!this.firstOutputFired) {
+      this.firstOutputFired = true;
+      this.opts.onFirstOutput?.(this);
+    }
     this.analyzeOutputActivity(data);
   }
 
@@ -1011,6 +1084,10 @@ export class TerminalPane {
 
   private updateLineBufferFromInput(data: string): void {
     if (data === '\r') {
+      const cmd = this.lineInputBuffer.trim();
+      if (cmd) {
+        this.opts.onCommandSent?.(this, cmd);
+      }
       this.lineInputBuffer = '';
       return;
     }
@@ -1029,14 +1106,50 @@ export class TerminalPane {
   }
 
   private analyzeOutputActivity(data: string): void {
-    // Ninguém consome fim-de-mensagem/erro: não há por que analisar
-    if (!this.opts.onMessageEnd && !this.opts.onErrorDetected) return;
+    if (
+      !this.opts.onStreamStart &&
+      !this.opts.onMessageEnd &&
+      !this.opts.onErrorDetected &&
+      !this.opts.onApprovalPrompt &&
+      !this.opts.onLocalhostUrl &&
+      !this.opts.onCwdChanged
+    ) {
+      return;
+    }
 
     // Chunks grandes (até 64KB): analisa só a cauda — suficiente para atividade e detecção de erro
     const sample = data.length > ACTIVITY_SAMPLE ? data.slice(-ACTIVITY_SAMPLE) : data;
     const plain = sample.includes('\x1b') ? sample.replace(ANSI_STRIP_RE, '') : sample;
 
     if (plain.trim().length > 0) {
+      this.lastPlainTail = (this.lastPlainTail + plain).slice(-900);
+
+      if (this.opts.onCwdChanged) {
+        const promptTail = this.lastPlainTail.slice(-300);
+        let lastPromptPath: string | null = null;
+        for (const m of promptTail.matchAll(PROMPT_CWD_RE)) {
+          const normalized = normalizeWindowsPath(m[1]);
+          if (normalized) lastPromptPath = normalized;
+        }
+        if (lastPromptPath && lastPromptPath !== this.cwd) {
+          this.cwd = lastPromptPath;
+          this.opts.onCwdChanged(this, lastPromptPath);
+        }
+      }
+
+      if (this.opts.onLocalhostUrl) {
+        const urlMatch = LOCALHOST_URL_RE.exec(plain);
+        if (urlMatch) {
+          const url = urlMatch[0];
+          const now = performance.now();
+          if (url !== this.lastLocalhostUrl || now - this.lastLocalhostAt > 3000) {
+            this.lastLocalhostUrl = url;
+            this.lastLocalhostAt = now;
+            this.opts.onLocalhostUrl(this, url);
+          }
+        }
+      }
+
       if (!this.streamActive) {
         if (this.isRecentMouseSuppression()) {
           return;
@@ -1045,6 +1158,7 @@ export class TerminalPane {
         this.streamStartedAt = performance.now();
         this.streamBytes = 0;
         this.streamChunks = 0;
+        this.opts.onStreamStart?.(this);
       }
       this.streamBytes += plain.length;
       this.streamChunks += 1;
@@ -1074,6 +1188,18 @@ export class TerminalPane {
       this.streamActive = false;
       this.streamBytes = 0;
       this.streamChunks = 0;
+
+      if (this.opts.onApprovalPrompt) {
+        const tailLines = this.lastPlainTail
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-4)
+          .join('\n');
+        if (tailLines && APPROVAL_RE.test(tailLines)) {
+          this.opts.onApprovalPrompt(this, tailLines);
+        }
+      }
 
       if (isSubstantial) {
         this.opts.onMessageEnd?.(this);
@@ -1277,8 +1403,51 @@ export class TerminalPane {
     }, 120);
   }
 
+  private async emitImageBlob(blob: Blob): Promise<void> {
+    if (!this.opts.onPasteImage || this.disposed) return;
+    try {
+      const pngBlob = blob.type === 'image/png' ? blob : await convertBlobToPng(blob);
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
+        reader.readAsDataURL(pngBlob);
+      });
+      if (dataUrl && !this.disposed) {
+        this.opts.onPasteImage(this, dataUrl);
+      }
+    } catch {
+      // Ignora erro de conversão
+    }
+  }
+
   private pasteFromClipboard(): void {
-    void navigator.clipboard
+    const cb = navigator.clipboard;
+    if (this.opts.onPasteImage && typeof cb.read === 'function') {
+      void cb
+        .read()
+        .then(async (items) => {
+          for (const item of items) {
+            const imgType = item.types.find((tp) => tp.startsWith('image/'));
+            if (imgType) {
+              const blob = await item.getType(imgType);
+              await this.emitImageBlob(blob);
+              return;
+            }
+          }
+          const clip = await cb.readText();
+          this.pasteText(clip);
+        })
+        .catch(() => {
+          void cb
+            .readText()
+            .then((clip) => this.pasteText(clip))
+            .catch(() => {});
+        });
+      return;
+    }
+
+    void cb
       .readText()
       .then((clip) => this.pasteText(clip))
       .catch(() => {});
@@ -1350,8 +1519,71 @@ export class TerminalPane {
     this.terminal.clear();
   }
 
+  public getPtyId(): number | null {
+    return this.ptyId;
+  }
+
+  public getSelectionText(): string {
+    return this.terminal.getSelection();
+  }
+
+  /** Cola um prompt completo respeitando bracketed paste e evitando disparo de confirmModal. */
+  public pastePrompt(text: string, submit = true): void {
+    if (!text || this.disposed || this.exited || this.ptyId === null) return;
+    this.lastKeyboardInputAt = performance.now();
+    this.terminal.paste(text);
+    if (submit) {
+      const ptyId = this.ptyId;
+      window.setTimeout(() => {
+        if (!this.disposed && !this.exited && this.ptyId === ptyId) {
+          void ptyWrite(ptyId, '\r');
+        }
+      }, 30);
+    }
+    this.focus();
+  }
+
+  /** Extrai o output do último comando usando marcadores OSC 133;A ou fallback das últimas linhas. */
+  public getLastCommandOutput(maxLines = 120): string {
+    const buf = this.terminal.buffer.active;
+    let lastNonEmpty = buf.length - 1;
+    while (lastNonEmpty >= 0) {
+      const line = buf.getLine(lastNonEmpty);
+      if (line && line.translateToString(true).trim().length > 0) break;
+      lastNonEmpty--;
+    }
+    if (lastNonEmpty < 0) return '';
+
+    const markers = this.promptMarkers.map((m) => m.line).filter((l) => l >= 0 && l <= lastNonEmpty);
+    let startLine = Math.max(0, lastNonEmpty - Math.min(maxLines, 80) + 1);
+    if (markers.length >= 2) {
+      const lastM = markers[markers.length - 1];
+      const prevM = markers[markers.length - 2];
+      startLine = lastNonEmpty - lastM <= 1 ? prevM : lastM;
+    } else if (markers.length === 1) {
+      startLine = markers[0];
+    }
+
+    startLine = Math.max(startLine, lastNonEmpty - maxLines + 1);
+    const out: string[] = [];
+    for (let i = startLine; i <= lastNonEmpty; i++) {
+      const line = buf.getLine(i);
+      if (!line) continue;
+      const str = line.translateToString(true);
+      if (line.isWrapped && out.length > 0) {
+        out[out.length - 1] += str;
+      } else {
+        out.push(str);
+      }
+    }
+    return out.join('\n').trim();
+  }
+
   public sendText(text: string, appendEnter = true): void {
     if (this.disposed || this.exited || this.ptyId === null) return;
+    if (appendEnter && text.trim()) {
+      this.opts.onCommandSent?.(this, text.trim());
+    }
     const payload = appendEnter ? `${text}\r` : text;
     void ptyWrite(this.ptyId, payload);
     if (appendEnter) {
@@ -1420,6 +1652,11 @@ export class TerminalPane {
     }
 
     void ptyWrite(this.ptyId, cmd);
+    const updatedCwd = normalizeWindowsPath(winPath) ?? targetPath;
+    if (updatedCwd && updatedCwd !== this.cwd) {
+      this.cwd = updatedCwd;
+      this.opts.onCwdChanged?.(this, updatedCwd);
+    }
     this.focus();
     return 'sent';
   }

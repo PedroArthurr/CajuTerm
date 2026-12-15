@@ -324,7 +324,18 @@ export function DEFAULT_SETTINGS(): AppSettings {
       openSettings: 'Ctrl+,',
       toggleAlwaysOnTop: 'Ctrl+Shift+A',
       quakeGlobal: 'CommandOrControl+Backquote',
+      promptComposer: 'Ctrl+Shift+Space',
+      sendToAgent: 'Ctrl+Shift+G',
     },
+    vibe: {
+      agentBadges: true,
+      notifyOnAgentDone: true,
+      notifyOnApproval: true,
+      dropPrefixAtForAgents: true,
+      gitHudEnabled: true,
+      detectLocalhostPreview: true,
+    },
+    recipes: [],
   };
 }
 

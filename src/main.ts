@@ -1,4 +1,5 @@
 import './styles/main.css';
+import './styles/vibe.css';
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { CursorFxLayer } from './fx/cursor-fx';
@@ -52,6 +53,18 @@ import { CommandPalette, type PaletteCommand } from './ui/command-palette';
 import { ConfirmModal } from './ui/confirm-modal';
 import { hidePopover, isPopoverShown, setModalFocusRestorer, showPopover } from './ui/modal-utils';
 import { SettingsModal } from './ui/settings-modal';
+import { AgentMonitor } from './vibe/agent-monitor';
+import { GitHudController } from './vibe/git-hud';
+import { quotePathForShell, setupNativeDragDrop } from './vibe/media-drop';
+import { maybeShowErrorPipeChip, sendContextToAgent } from './vibe/pane-pipe';
+import { expandPromptVariables, PromptComposer } from './vibe/prompt-composer';
+import {
+  askInlinePrompt,
+  BUILTIN_RECIPES,
+  captureCurrentTabAsRecipe,
+  runNewWorktreeFlow,
+} from './vibe/recipes';
+import { saveClipboardImage } from './vibe/vibe-bridge';
 
 const loadedFontKeys = new Set<string>();
 
@@ -244,7 +257,9 @@ async function bootstrap(): Promise<void> {
     isSearchOpen() ||
     palette.isPaletteOpen() ||
     settingsModal.isModalOpen() ||
-    confirmModal.isOpen();
+    confirmModal.isOpen() ||
+    composer.isOpen() ||
+    gitHud.isDrawerOpen();
 
   /* ---------------------------- Atalhos ------------------------------ */
 
@@ -278,6 +293,29 @@ async function bootstrap(): Promise<void> {
       { combo: kb.focusUp, run: () => workspace.focusDirection('up') },
       { combo: kb.focusDown, run: () => workspace.focusDirection('down') },
       { combo: kb.toggleAlwaysOnTop, run: () => void toggleAlwaysOnTop() },
+      {
+        combo: kb.promptComposer,
+        run: () => {
+          const pane = workspace.getActivePane();
+          if (pane) composer.toggle(pane);
+        },
+      },
+      {
+        combo: kb.sendToAgent,
+        run: () => {
+          const pane = workspace.getActivePane();
+          if (pane && agentMonitor) {
+            void sendContextToAgent({
+              sourcePane: pane,
+              workspace,
+              agentMonitor,
+              composer,
+              lang: lang(),
+              onToast: (m) => showAppToast(m),
+            });
+          }
+        },
+      },
       ...bundle.settings.profiles
         .filter((p) => !!p.shortcut)
         .map((p) => ({ combo: p.shortcut, run: () => void workspace.createTab(p) })),
@@ -355,6 +393,33 @@ async function bootstrap(): Promise<void> {
 
   /* ---------------------------- Workspace ---------------------------- */
 
+  let agentMonitor: AgentMonitor | null = null;
+  let composer!: PromptComposer;
+  let gitHud!: GitHudController;
+  const previewChip = document.getElementById('status-preview-chip') as HTMLButtonElement | null;
+  const tabLocalhostUrls = new Map<string, { url: string; sourcePaneId: string }>();
+
+  const syncPreviewChip = () => {
+    if (!previewChip) return;
+    const activeTab = workspace?.getActiveTab();
+    const detected = activeTab ? tabLocalhostUrls.get(activeTab.id) : undefined;
+    if (!detected || bundle.settings.vibe?.detectLocalhostPreview === false) {
+      previewChip.classList.add('hidden');
+      previewChip.textContent = '';
+      return;
+    }
+    let portLabel = 'localhost';
+    try {
+      const u = new URL(detected.url);
+      portLabel = u.port ? `:${u.port}` : u.host;
+    } catch {
+      // fallback
+    }
+    previewChip.textContent = `🌐 Preview ${portLabel}`;
+    previewChip.title = detected.url;
+    previewChip.classList.remove('hidden');
+  };
+
   const workspace = new WorkspaceManager(
     stageEl,
     tabsBarEl,
@@ -366,6 +431,13 @@ async function bootstrap(): Promise<void> {
         if (pane) {
           statusProfile.textContent = pane.profile.name;
           statusDims.textContent = `${pane.terminal.cols}×${pane.terminal.rows}`;
+          agentMonitor?.onPaneFocused(pane);
+          void gitHud?.refresh(pane.cwd);
+        }
+      },
+      onCwdChanged: (pane, cwd) => {
+        if (workspace.getActivePane()?.paneId === pane.paneId) {
+          void gitHud?.refresh(cwd);
         }
       },
       onCursorMove: (pos) => {
@@ -379,11 +451,81 @@ async function bootstrap(): Promise<void> {
       onDimensionsChange: (cols, rows) => {
         statusDims.textContent = `${cols}×${rows}`;
       },
-      onTabsChanged: () => {},
+      onTabsChanged: () => {
+        agentMonitor?.syncAllTabs();
+        syncPreviewChip();
+      },
+      onPaneCreated: (pane) => {
+        agentMonitor?.registerPane(pane);
+      },
+      onPaneClosed: (pane) => {
+        agentMonitor?.unregisterPane(pane.paneId);
+      },
+      onCommandSent: (pane, cmd) => {
+        agentMonitor?.onCommandSent(pane, cmd);
+      },
+      onStreamStart: (pane) => {
+        agentMonitor?.onStreamStart(pane);
+      },
+      onProgressOsc: (pane, state, progress) => {
+        agentMonitor?.onProgressOsc(pane, state, progress);
+      },
+      onApprovalPrompt: (pane) => {
+        agentMonitor?.onApprovalPrompt(pane);
+      },
+      onLocalhostUrl: (pane, url) => {
+        if (bundle.settings.vibe?.detectLocalhostPreview === false) return;
+        const tab = workspace.getTabForPane(pane.paneId);
+        if (!tab) return;
+        tabLocalhostUrls.set(tab.id, { url, sourcePaneId: pane.paneId });
+        if (tab.id === workspace.activeTabId) {
+          syncPreviewChip();
+        }
+      },
+      getLang: lang,
+      onToast: (msg, kind) => showAppToast(msg, kind),
+      onSendPreviewErrors: (preview) => {
+        const source =
+          workspace.getAllPanes().find((p) => p.paneId === preview.sourcePaneId) ??
+          workspace.getActivePane();
+        if (!source || !agentMonitor) return;
+        const errTextBlock = preview.formatErrorsForAgent();
+        void sendContextToAgent({
+          sourcePane: source,
+          workspace,
+          agentMonitor,
+          composer,
+          lang: lang(),
+          customText: errTextBlock || undefined,
+          prefix: errTextBlock
+            ? `Erros do navegador em ${preview.url}:`
+            : `Analise o erro do servidor (${preview.url}):`,
+          onToast: (m) => showAppToast(m),
+        });
+      },
+      onPasteImage: (pane, base64Png) => {
+        void saveClipboardImage(base64Png)
+          .then((savedPath) => {
+            const st = agentMonitor?.getState(pane.paneId);
+            const prefixAt = Boolean(
+              bundle.settings.vibe?.dropPrefixAtForAgents &&
+                (st?.agentKind !== null || st?.role === 'agent')
+            );
+            const quoted = quotePathForShell(savedPath);
+            const payload = prefixAt ? `@${quoted} ` : `${quoted} `;
+            pane.pasteText(payload);
+            showAppToast(`${t('vibe.clipSaved', lang())} ${savedPath}`);
+          })
+          .catch((err) => {
+            showAppToast(`${t('vibe.clipError', lang())} ${errText(err)}`, 'error');
+          });
+      },
       onMessageEnd: (pane) => {
         soundFx.playMessageEnd();
+        agentMonitor?.onMessageEnd(pane);
         if (workspace.getActivePane()?.paneId === pane.paneId) {
           cursorFx.spawnReactionBurst('✨', pane.getCursorScreenPos());
+          void gitHud?.refresh(pane.cwd);
         }
       },
       onBell: (pane) => {
@@ -394,6 +536,17 @@ async function bootstrap(): Promise<void> {
       },
       onErrorDetected: (pane) => {
         soundFx.playErrorAlert();
+        agentMonitor?.onErrorDetected(pane);
+        if (agentMonitor) {
+          maybeShowErrorPipeChip({
+            pane,
+            workspace,
+            agentMonitor,
+            composer,
+            lang: lang(),
+            onToast: (m) => showAppToast(m),
+          });
+        }
         if (workspace.getActivePane()?.paneId === pane.paneId) {
           cursorFx.spawnReactionBurst('💥', pane.getCursorScreenPos());
         }
@@ -442,6 +595,30 @@ async function bootstrap(): Promise<void> {
   );
 
   let activeSettings: AppSettings = bundle.settings;
+  agentMonitor = new AgentMonitor(workspace, () => activeSettings);
+  composer = new PromptComposer({
+    root: document.getElementById('composer-root')!,
+    getSettings: () => activeSettings,
+    getBranch: () => gitHud?.getCurrentBranch() ?? '',
+    onToast: (msg, kind) => showAppToast(msg, kind),
+    onSendFeedback: () => soundFx.playSnippetSend(),
+  });
+  gitHud = new GitHudController({
+    statusEl: document.getElementById('status-git')!,
+    drawerRoot: document.getElementById('vibe-drawer-root')!,
+    workspace,
+    agentMonitor,
+    composer,
+    getSettings: () => activeSettings,
+    confirm: (opts) => confirmModal.open(opts),
+    onToast: (msg, kind) => showAppToast(msg, kind),
+  });
+  void setupNativeDragDrop({
+    workspace,
+    agentMonitor,
+    getSettings: () => activeSettings,
+    dropHintLabel: () => t('vibe.dropHint', lang()),
+  });
 
   /** `cd` no painel ativo; com programa em primeiro plano (claude, agy, vim...) abre nova aba no caminho. */
   const cdActivePane = async (path: string): Promise<void> => {
@@ -504,6 +681,7 @@ async function bootstrap(): Promise<void> {
     setTip('btn-search', 'btn.search', kb.find);
     setTip('btn-palette', 'btn.palette', kb.commandPalette);
     setTip('btn-always-on-top', 'btn.alwaysOnTop', kb.toggleAlwaysOnTop);
+    setTip('btn-composer', 'btn.composer', kb.promptComposer);
     setTip('btn-settings', 'btn.settings', kb.openSettings);
     setTip('win-min', 'win.minimize');
     setTip('win-max', 'win.maximize');
@@ -546,6 +724,9 @@ async function bootstrap(): Promise<void> {
     soundFx.updateConfig(settings.sounds);
 
     workspace.updateConfig(settings, themes);
+    agentMonitor?.syncAllTabs();
+    void gitHud?.refresh();
+    syncPreviewChip();
     requestAnimationFrame(() => workspace.fitAllVisible());
 
     const [r, g, b] = hexToRgbTuple(theme.colors.background);
@@ -744,6 +925,19 @@ async function bootstrap(): Promise<void> {
       !forceInsertOnly &&
       (snippet.confirm || (snippet.command.trim() === '/clear' && bundle.settings.confirmClear));
 
+    const dispatchResolved = async (useEnter: boolean) => {
+      const pane = workspace.getActivePane();
+      if (!pane) return;
+      const resolved = snippet.command.includes('{{')
+        ? await expandPromptVariables(snippet.command, {
+            pane,
+            getBranch: () => gitHud?.getCurrentBranch() ?? '',
+          })
+        : snippet.command;
+      soundFx.playSnippetSend();
+      pane.sendText(resolved, useEnter);
+    };
+
     if (needsConfirm) {
       const l = lang();
       confirmModal.open({
@@ -752,16 +946,14 @@ async function bootstrap(): Promise<void> {
         preview: snippet.command,
         onConfirm: () => {
           recordSnippetExecution(snippet, false);
-          soundFx.playSnippetSend();
-          workspace.getActivePane()?.sendText(snippet.command, autoEnter);
+          void dispatchResolved(autoEnter);
         },
       });
       return;
     }
 
     recordSnippetExecution(snippet, forceInsertOnly);
-    soundFx.playSnippetSend();
-    workspace.getActivePane()?.sendText(snippet.command, autoEnter);
+    void dispatchResolved(autoEnter);
   };
 
   const buildPaletteCommands = (): PaletteCommand[] => {
@@ -796,7 +988,81 @@ async function bootstrap(): Promise<void> {
       { id: 'zoom-reset', label: t('cmd.zoomReset', l), shortcut: 'Ctrl+0', run: () => workspace.getActivePane()?.resetZoom() },
       { id: 'prompt-prev', label: t('cmd.promptPrev', l), shortcut: 'Ctrl+Shift+↑', run: () => void workspace.getActivePane()?.jumpToPrompt(-1) },
       { id: 'prompt-next', label: t('cmd.promptNext', l), shortcut: 'Ctrl+Shift+↓', run: () => void workspace.getActivePane()?.jumpToPrompt(1) },
+      {
+        id: 'prompt-composer',
+        label: t('cmd.promptComposer', l),
+        shortcut: sc(kb.promptComposer),
+        run: () => {
+          const pane = workspace.getActivePane();
+          if (pane) composer.toggle(pane);
+        },
+      },
+      {
+        id: 'send-to-agent',
+        label: t('cmd.sendToAgent', l),
+        shortcut: sc(kb.sendToAgent),
+        run: () => {
+          const pane = workspace.getActivePane();
+          if (pane && agentMonitor) {
+            void sendContextToAgent({
+              sourcePane: pane,
+              workspace,
+              agentMonitor,
+              composer,
+              lang: l,
+              onToast: (m) => showAppToast(m),
+            });
+          }
+        },
+      },
+      {
+        id: 'new-worktree',
+        label: t('cmd.newWorktree', l),
+        run: () =>
+          void runNewWorktreeFlow({
+            workspace,
+            lang: l,
+            onToast: (m, k) => showAppToast(m, k),
+          }),
+      },
+      {
+        id: 'git-checkpoint',
+        label: t('cmd.gitCheckpoint', l),
+        run: () => void gitHud.createCheckpoint(),
+      },
+      {
+        id: 'git-diff',
+        label: t('cmd.gitDiff', l),
+        run: () => void gitHud.openDiffDrawer(),
+      },
+      {
+        id: 'open-preview',
+        label: t('cmd.openPreview', l),
+        run: () => {
+          const activeTab = workspace.getActiveTab();
+          const detected = activeTab ? tabLocalhostUrls.get(activeTab.id) : undefined;
+          if (detected) {
+            workspace.openPreviewSplit(detected.url, detected.sourcePaneId);
+          } else {
+            void askInlinePrompt(t('vibe.previewOpen', l), 'http://localhost:3000').then((url) => {
+              if (url) {
+                workspace.openPreviewSplit(url, workspace.getActivePane()?.paneId);
+              }
+            });
+          }
+        },
+      },
     ];
+
+    const allRecipes = [...BUILTIN_RECIPES, ...(bundle.settings.recipes ?? [])];
+    for (const r of allRecipes) {
+      cmds.push({
+        id: `recipe-${r.id}`,
+        category: t('vibe.recipesHeader', l),
+        label: r.name,
+        run: () => void workspace.createTabFromRecipe(r),
+      });
+    }
 
     for (const p of bundle.settings.profiles) {
       cmds.push({
@@ -982,7 +1248,59 @@ async function bootstrap(): Promise<void> {
       }
     });
 
-    menu.append(filterInput, listEl);
+    const vibeActions = document.createElement('div');
+    vibeActions.className = 'paths-vibe-actions';
+
+    const wtBtn = document.createElement('button');
+    wtBtn.type = 'button';
+    wtBtn.className = 'paths-main-btn';
+    wtBtn.textContent = t('vibe.worktreeNew', l);
+    wtBtn.addEventListener('click', () => {
+      closeDropdown('paths-dropdown');
+      void runNewWorktreeFlow({
+        workspace,
+        lang: l,
+        onToast: (m, k) => showAppToast(m, k),
+      });
+    });
+
+    const saveRecBtn = document.createElement('button');
+    saveRecBtn.type = 'button';
+    saveRecBtn.className = 'paths-main-btn';
+    saveRecBtn.textContent = t('vibe.recipeSaveCurrent', l);
+    saveRecBtn.addEventListener('click', () => {
+      closeDropdown('paths-dropdown');
+      void askInlinePrompt(t('vibe.recipeNamePrompt', l), 'Meu Setup').then((name) => {
+        if (!name) return;
+        const rec = captureCurrentTabAsRecipe(workspace, name);
+        if (!rec) return;
+        bundle.settings.recipes = [...(bundle.settings.recipes ?? []), rec];
+        void saveMainSettings().then(() => {
+          showAppToast(`${t('vibe.recipeSaved', l)} ${rec.name}`, 'success');
+        });
+      });
+    });
+
+    vibeActions.append(wtBtn, saveRecBtn);
+
+    const allRecipes = [...BUILTIN_RECIPES, ...(bundle.settings.recipes ?? [])];
+    const recipeHeader = document.createElement('div');
+    recipeHeader.className = 'paths-group-title';
+    recipeHeader.textContent = t('vibe.recipesHeader', l);
+    vibeActions.appendChild(recipeHeader);
+    for (const r of allRecipes) {
+      const rBtn = document.createElement('button');
+      rBtn.type = 'button';
+      rBtn.className = 'paths-main-btn';
+      rBtn.textContent = `⚡ ${r.name}`;
+      rBtn.addEventListener('click', () => {
+        closeDropdown('paths-dropdown');
+        void workspace.createTabFromRecipe(r);
+      });
+      vibeActions.appendChild(rBtn);
+    }
+
+    menu.append(filterInput, vibeActions, listEl);
     renderList();
     requestAnimationFrame(() => filterInput.focus());
   };
@@ -1525,6 +1843,17 @@ async function bootstrap(): Promise<void> {
       s.enabled = !s.enabled;
     });
   });
+  previewChip?.addEventListener('click', () => {
+    const activeTab = workspace.getActiveTab();
+    const detected = activeTab ? tabLocalhostUrls.get(activeTab.id) : undefined;
+    if (detected) {
+      workspace.openPreviewSplit(detected.url, detected.sourcePaneId);
+    }
+  });
+  document.getElementById('btn-composer')?.addEventListener('click', () => {
+    const pane = workspace.getActivePane();
+    if (pane) composer.toggle(pane);
+  });
   document.getElementById('btn-split-v')?.addEventListener('click', () => workspace.splitActive('vertical'));
   document.getElementById('btn-split-h')?.addEventListener('click', () => workspace.splitActive('horizontal'));
   document.getElementById('btn-close-split')?.addEventListener('click', () => workspace.closeActivePane());
@@ -1589,12 +1918,26 @@ async function bootstrap(): Promise<void> {
           settingsModal.handleEscape();
           return;
         }
+        if (gitHud.isDrawerOpen()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          gitHud.closeDrawer();
+          return;
+        }
         if (isSearchOpen()) {
           ev.preventDefault();
           ev.stopPropagation();
           closeSearch();
           return;
         }
+      }
+
+      if (composer.isOpen()) {
+        if (matchesShortcut(ev, bundle.settings.keybindings.promptComposer)) {
+          ev.preventDefault();
+          composer.close();
+        }
+        return;
       }
 
       if (settingsModal.isModalOpen() || palette.isPaletteOpen()) {

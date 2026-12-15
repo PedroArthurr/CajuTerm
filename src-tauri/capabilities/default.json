@@ -19,6 +19,7 @@
     "core:window:allow-set-position",
     "core:window:allow-is-maximized",
     "core:window:allow-is-visible",
+    "core:window:allow-request-user-attention",
     "global-shortcut:default"
   ]
 }

@@ -77,6 +77,8 @@ const KEYBINDING_LABELS: Record<keyof KeybindingsConfig, TranslationKey> = {
   openSettings: 'kb.openSettings',
   toggleAlwaysOnTop: 'kb.toggleAlwaysOnTop',
   quakeGlobal: 'kb.quakeGlobal',
+  promptComposer: 'kb.promptComposer',
+  sendToAgent: 'kb.sendToAgent',
 };
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));

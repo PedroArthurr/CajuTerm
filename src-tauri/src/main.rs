@@ -4,6 +4,7 @@
 mod commands;
 mod config;
 mod pty;
+mod vibe;
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use tauri_plugin_global_shortcut::ShortcutState;
 use crate::commands::{apply_vibrancy_to_window, register_quake_shortcut, toggle_quake_window, QuakeState};
 use crate::config::{start_config_watcher, ConfigState};
 use crate::pty::PtyManager;
+use crate::vibe::GitWatcherState;
 
 fn main() {
     let config_state = match ConfigState::init() {
@@ -25,6 +27,7 @@ fn main() {
 
     let pty_manager = Arc::new(PtyManager::new());
     let quake_state = Arc::new(QuakeState::new());
+    let git_watcher_state = Arc::new(GitWatcherState::new());
 
     let builder = tauri::Builder::default()
         .plugin(
@@ -44,12 +47,14 @@ fn main() {
         .manage(Arc::clone(&config_state))
         .manage(Arc::clone(&pty_manager))
         .manage(Arc::clone(&quake_state))
+        .manage(Arc::clone(&git_watcher_state))
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
             if let Err(err) = start_config_watcher(app_handle.clone(), Arc::clone(&config_state)) {
                 eprintln!("Aviso: hot-reload de arquivos desativado: {err}");
             }
+            tauri::async_runtime::spawn_blocking(vibe::cleanup_old_clip_images);
 
             if let Ok(bundle) = config_state.load_bundle() {
                 if let Some(window) = app.get_webview_window("main") {
@@ -72,6 +77,20 @@ fn main() {
             commands::pty_resize,
             commands::pty_kill,
             commands::pty_has_child,
+            commands::pty_child_processes,
+            commands::request_user_attention,
+            vibe::save_clipboard_image,
+            vibe::list_project_files,
+            vibe::watch_git_repo,
+            vibe::git_list_worktrees,
+            vibe::git_create_worktree,
+            vibe::git_remove_worktree,
+            vibe::git_status_summary,
+            vibe::git_checkpoint_create,
+            vibe::git_checkpoint_list,
+            vibe::git_checkpoint_restore,
+            vibe::git_diff_files,
+            vibe::git_diff_file,
             commands::get_config_bundle,
             commands::save_settings,
             commands::save_raw_settings,

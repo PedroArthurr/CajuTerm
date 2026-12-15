@@ -1,9 +1,13 @@
 import type {
   AppSettings,
   CursorScreenPos,
+  PaneRole,
   ProfileConfig,
+  RecipeNode,
   ThemeConfig,
+  WorkspaceRecipe,
 } from '../types';
+import { PreviewPane } from '../vibe/preview-pane';
 import { TerminalPane } from './terminal-pane';
 import '../styles/terminal.css';
 
@@ -14,6 +18,11 @@ export interface LeafNode {
   pane: TerminalPane;
 }
 
+export interface PreviewNode {
+  type: 'preview';
+  preview: PreviewPane;
+}
+
 export interface SplitNode {
   type: 'split';
   direction: SplitDirection;
@@ -22,7 +31,7 @@ export interface SplitNode {
   second: LayoutNode;
 }
 
-export type LayoutNode = LeafNode | SplitNode;
+export type LayoutNode = LeafNode | PreviewNode | SplitNode;
 
 export interface TabRecord {
   id: string;
@@ -43,6 +52,19 @@ export interface WorkspaceCallbacks {
   onMessageEnd?: (pane: TerminalPane) => void;
   onBell?: (pane: TerminalPane) => void;
   onErrorDetected?: (pane: TerminalPane) => void;
+  onCwdChanged?: (pane: TerminalPane, cwd: string) => void;
+  onStreamStart?: (pane: TerminalPane) => void;
+  onProgressOsc?: (pane: TerminalPane, state: number, progress: number | null) => void;
+  onApprovalPrompt?: (pane: TerminalPane, snippet: string) => void;
+  onLocalhostUrl?: (pane: TerminalPane, url: string) => void;
+  onPasteImage?: (pane: TerminalPane, base64Png: string) => void;
+  onFirstOutput?: (pane: TerminalPane) => void;
+  onCommandSent?: (pane: TerminalPane, command: string) => void;
+  onPaneCreated?: (pane: TerminalPane, tabId: string) => void;
+  onPaneClosed?: (pane: TerminalPane) => void;
+  getLang?: () => string;
+  onSendPreviewErrors?: (preview: PreviewPane) => void;
+  onToast?: (msg: string, kind?: 'success' | 'error') => void;
   onConfirmCommand?: (pane: TerminalPane, rawInput: string, resolvedCommand: string) => void;
   onSearchResults?: (pane: TerminalPane, r: { resultIndex: number; resultCount: number }) => void;
   onConfirmPaste?: (pane: TerminalPane, text: string, proceed: () => void) => void;
@@ -50,6 +72,8 @@ export interface WorkspaceCallbacks {
 
 interface TabElements {
   root: HTMLDivElement;
+  statusDot: HTMLSpanElement;
+  agentTag: HTMLSpanElement;
   title: HTMLSpanElement;
 }
 
@@ -84,6 +108,7 @@ export class WorkspaceManager {
   private tabEls = new Map<string, TabElements>();
   private renamingTabId: string | null = null;
   private tabDrag: TabDragState | null = null;
+  private pendingRecipeCommands = new Map<string, string>();
 
   constructor(
     stageEl: HTMLElement,
@@ -145,8 +170,122 @@ export class WorkspaceManager {
     this.tabs.push(tab);
     this.stageEl.appendChild(containerEl);
     this.renderTabLayout(tab);
+    this.callbacks.onPaneCreated?.(pane, tabId);
     this.switchTab(tab.id);
     return tab;
+  }
+
+  public createTabFromRecipe(recipe: WorkspaceRecipe, cwdOverride?: string): TabRecord {
+    const fallbackProfile =
+      this.settings.profiles.find((p) => p.id === this.settings.defaultProfile) ??
+      this.settings.profiles[0];
+    const baseCwd = (cwdOverride ?? recipe.cwd) || this.getActivePane()?.cwd || fallbackProfile.cwd;
+
+    const tabId = `tab-${this.idCounter++}`;
+    const containerEl = document.createElement('div');
+    containerEl.className = 'tab-viewport';
+    if (this.settings.animations.tabFade) {
+      containerEl.classList.add('tab-fade');
+    }
+
+    const createdPanes: TerminalPane[] = [];
+
+    const buildNode = (rNode: RecipeNode): LayoutNode => {
+      if (rNode.type === 'leaf') {
+        const baseProfile =
+          (rNode.profileId && this.settings.profiles.find((p) => p.id === rNode.profileId)) ||
+          fallbackProfile;
+        const resolvedProfile = baseCwd ? { ...baseProfile, cwd: baseCwd } : baseProfile;
+        const pane = this.createPane(resolvedProfile, rNode.role);
+        if (rNode.title) {
+          pane.title = rNode.title;
+        }
+        if (rNode.command && rNode.command.trim()) {
+          this.pendingRecipeCommands.set(pane.paneId, rNode.command.trim());
+          // Fallback caso o shell demore ou não emita antes de 650ms
+          window.setTimeout(() => this.flushPendingRecipeCommand(pane), 650);
+        }
+        createdPanes.push(pane);
+        return { type: 'leaf', pane };
+      }
+
+      const ratio =
+        typeof rNode.ratio === 'number' && Number.isFinite(rNode.ratio)
+          ? Math.max(0.15, Math.min(0.85, rNode.ratio))
+          : 0.5;
+      return {
+        type: 'split',
+        direction: rNode.direction,
+        ratio,
+        first: buildNode(rNode.first),
+        second: buildNode(rNode.second),
+      };
+    };
+
+    const root = buildNode(recipe.layout);
+    const firstPane = createdPanes[0];
+    const tab: TabRecord = {
+      id: tabId,
+      root,
+      activePaneId: firstPane?.paneId ?? '',
+      containerEl,
+      customTitle: recipe.name,
+    };
+
+    this.tabs.push(tab);
+    this.stageEl.appendChild(containerEl);
+    this.renderTabLayout(tab);
+    for (const p of createdPanes) {
+      this.callbacks.onPaneCreated?.(p, tabId);
+    }
+    this.switchTab(tab.id);
+    return tab;
+  }
+
+  public exportActiveTabLayout(): RecipeNode | null {
+    const tab = this.getActiveTab();
+    if (!tab) return null;
+    const toRecipe = (node: LayoutNode): RecipeNode | null => {
+      if (node.type === 'leaf') {
+        return {
+          type: 'leaf',
+          profileId: node.pane.profile.id,
+          role: node.pane.role,
+          title: node.pane.title,
+        };
+      }
+      if (node.type === 'preview') {
+        return null;
+      }
+      const first = toRecipe(node.first);
+      const second = toRecipe(node.second);
+      if (first && second) {
+        return {
+          type: 'split',
+          direction: node.direction,
+          ratio: Number(node.ratio.toFixed(2)),
+          first,
+          second,
+        };
+      }
+      return first ?? second;
+    };
+    return toRecipe(tab.root);
+  }
+
+  private flushPendingRecipeCommand(pane: TerminalPane): void {
+    const cmd = this.pendingRecipeCommands.get(pane.paneId);
+    if (!cmd) return;
+    this.pendingRecipeCommands.delete(pane.paneId);
+    if (!pane.exited && pane.getPtyId() !== null) {
+      pane.sendText(cmd, true);
+    } else {
+      window.setTimeout(() => {
+        if (!pane.exited && pane.getPtyId() !== null) {
+          pane.sendText(cmd, true);
+        }
+      }, 300);
+    }
   }
 
   public switchTab(tabId: string): void {
@@ -193,7 +332,11 @@ export class WorkspaceManager {
     const [removed] = this.tabs.splice(idx, 1);
     this.tabMru = this.tabMru.filter((id) => id !== removed.id);
     for (const pane of this.collectPanes(removed.root)) {
+      this.callbacks.onPaneClosed?.(pane);
       pane.dispose();
+    }
+    for (const preview of this.collectPreviews(removed.root)) {
+      preview.dispose();
     }
     removed.containerEl.remove();
 
@@ -232,6 +375,7 @@ export class WorkspaceManager {
     tab.activePaneId = newPane.paneId;
 
     this.renderTabLayout(tab);
+    this.callbacks.onPaneCreated?.(newPane, tab.id);
     this.syncWebglBudget();
     this.syncActivePaneFlags();
     this.updateTabsBarState();
@@ -265,7 +409,10 @@ export class WorkspaceManager {
     const nextRoot = this.removeLeaf(tab.root, paneId);
     if (!nextRoot) return;
 
-    victim?.dispose();
+    if (victim) {
+      this.callbacks.onPaneClosed?.(victim);
+      victim.dispose();
+    }
     tab.root = nextRoot;
 
     const remaining = this.collectPanes(tab.root);
@@ -353,7 +500,64 @@ export class WorkspaceManager {
     }
   }
 
-  private createPane(profile: ProfileConfig): TerminalPane {
+  public getTabForPane(paneId: string): TabRecord | null {
+    return this.tabs.find((t) => this.collectPanes(t.root).some((p) => p.paneId === paneId)) ?? null;
+  }
+
+  public getAllPanes(): TerminalPane[] {
+    return this.tabs.flatMap((t) => this.collectPanes(t.root));
+  }
+
+  public getPanesInTab(tabId: string): TerminalPane[] {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    return tab ? this.collectPanes(tab.root) : [];
+  }
+
+  public focusPaneById(paneId: string): TerminalPane | null {
+    const tab = this.getTabForPane(paneId);
+    if (!tab) return null;
+    const pane = this.collectPanes(tab.root).find((p) => p.paneId === paneId);
+    if (!pane) return null;
+    if (this.activeTabId !== tab.id) {
+      tab.activePaneId = paneId;
+      this.switchTab(tab.id);
+    } else {
+      this.focusPane(pane);
+    }
+    return pane;
+  }
+
+  public setTabAgentStatus(
+    tabId: string,
+    status: 'idle' | 'running' | 'waiting_approval' | 'done' | 'error',
+    agentLabel: string | null,
+    enabled = true
+  ): void {
+    const els = this.tabEls.get(tabId);
+    if (!els) return;
+    els.statusDot.className = enabled ? `tab-status-dot status-${status}` : 'tab-status-dot hidden';
+    if (enabled && agentLabel) {
+      els.agentTag.textContent = agentLabel;
+      els.agentTag.classList.remove('hidden');
+    } else {
+      els.agentTag.textContent = '';
+      els.agentTag.classList.add('hidden');
+    }
+  }
+
+  public setPaneStatusClass(
+    pane: TerminalPane,
+    status: 'idle' | 'running' | 'waiting_approval' | 'done' | 'error',
+    enabled = true
+  ): void {
+    const cl = pane.element.classList;
+    cl.remove('pane-status-running', 'pane-status-waiting', 'pane-status-done', 'pane-status-error');
+    if (!enabled || status === 'idle') return;
+    if (status === 'waiting_approval') cl.add('pane-status-waiting');
+    else cl.add(`pane-status-${status}`);
+  }
+
+  private createPane(profile: ProfileConfig, role?: PaneRole): TerminalPane {
     const paneId = `pane-${this.idCounter++}`;
     const theme = this.resolveThemeForProfile(profile);
     const cb = this.callbacks;
@@ -363,6 +567,7 @@ export class WorkspaceManager {
       profile,
       settings: this.settings,
       theme,
+      role,
       isAppShortcut: cb.isAppShortcut,
       onFocus: (pane) => this.focusPane(pane),
       onTitleChange: (pane) => this.updateTabTitleForPane(pane),
@@ -381,10 +586,28 @@ export class WorkspaceManager {
           cb.onDimensionsChange(cols, rows);
         }
       },
-      // Só repassa os opcionais existentes: o painel pula a análise de saída se ninguém consome
+      onCwdChanged: cb.onCwdChanged ? (pane, cwd) => cb.onCwdChanged?.(pane, cwd) : undefined,
+      onStreamStart: cb.onStreamStart ? (pane) => cb.onStreamStart?.(pane) : undefined,
       onMessageEnd: cb.onMessageEnd ? (pane) => cb.onMessageEnd?.(pane) : undefined,
       onBell: (pane) => cb.onBell?.(pane),
       onErrorDetected: cb.onErrorDetected ? (pane) => cb.onErrorDetected?.(pane) : undefined,
+      onProgressOsc: cb.onProgressOsc
+        ? (pane, state, progress) => cb.onProgressOsc?.(pane, state, progress)
+        : undefined,
+      onApprovalPrompt: cb.onApprovalPrompt
+        ? (pane, snippet) => cb.onApprovalPrompt?.(pane, snippet)
+        : undefined,
+      onLocalhostUrl: cb.onLocalhostUrl
+        ? (pane, url) => cb.onLocalhostUrl?.(pane, url)
+        : undefined,
+      onPasteImage: cb.onPasteImage
+        ? (pane, base64) => cb.onPasteImage?.(pane, base64)
+        : undefined,
+      onFirstOutput: (pane) => {
+        this.flushPendingRecipeCommand(pane);
+        cb.onFirstOutput?.(pane);
+      },
+      onCommandSent: cb.onCommandSent ? (pane, cmd) => cb.onCommandSent?.(pane, cmd) : undefined,
       onConfirmCommand: (pane, rawInput, resolvedCommand) =>
         cb.onConfirmCommand?.(pane, rawInput, resolvedCommand),
       onSearchResults: (pane, r) => cb.onSearchResults?.(pane, r),
@@ -461,6 +684,65 @@ export class WorkspaceManager {
     );
   }
 
+  public openPreviewSplit(url: string, sourcePaneId?: string): PreviewPane | null {
+    const tab = this.getActiveTab();
+    if (!tab) return null;
+
+    const existing = this.collectPreviews(tab.root)[0];
+    if (existing) {
+      if (sourcePaneId) existing.sourcePaneId = sourcePaneId;
+      existing.navigate(url);
+      return existing;
+    }
+
+    const preview = new PreviewPane({
+      paneId: `preview-${this.idCounter++}`,
+      initialUrl: url,
+      sourcePaneId,
+      getLang: () => this.callbacks.getLang?.() ?? this.settings.language,
+      onClose: (id) => this.closePreview(id),
+      onSendErrorsToAgent: (pv) => this.callbacks.onSendPreviewErrors?.(pv),
+      onToast: (msg, kind) => this.callbacks.onToast?.(msg, kind),
+    });
+
+    tab.root = {
+      type: 'split',
+      direction: 'vertical',
+      ratio: 0.58,
+      first: tab.root,
+      second: { type: 'preview', preview },
+    };
+
+    this.renderTabLayout(tab);
+    requestAnimationFrame(() => {
+      for (const pane of this.collectPanes(tab.root)) {
+        pane.fitNow();
+      }
+    });
+    return preview;
+  }
+
+  public closePreview(previewId: string): void {
+    const tab = this.tabs.find((t) =>
+      this.collectPreviews(t.root).some((pv) => pv.paneId === previewId)
+    );
+    if (!tab) return;
+
+    const victim = this.collectPreviews(tab.root).find((pv) => pv.paneId === previewId);
+    const nextRoot = this.removeNodeById(tab.root, previewId);
+    if (!nextRoot) return;
+    victim?.dispose();
+    tab.root = nextRoot;
+
+    this.renderTabLayout(tab);
+    requestAnimationFrame(() => {
+      for (const pane of this.collectPanes(tab.root)) {
+        pane.fitNow();
+      }
+      this.getActivePane()?.focus();
+    });
+  }
+
   private replaceLeafWithSplit(
     node: LayoutNode,
     targetPaneId: string,
@@ -479,6 +761,9 @@ export class WorkspaceManager {
       }
       return node;
     }
+    if (node.type === 'preview') {
+      return node;
+    }
     return {
       ...node,
       first: this.replaceLeafWithSplit(node.first, targetPaneId, direction, newPane),
@@ -487,21 +772,35 @@ export class WorkspaceManager {
   }
 
   private removeLeaf(node: LayoutNode, targetPaneId: string): LayoutNode | null {
+    return this.removeNodeById(node, targetPaneId);
+  }
+
+  private removeNodeById(node: LayoutNode, targetId: string): LayoutNode | null {
     if (node.type === 'leaf') {
-      return node.pane.paneId === targetPaneId ? null : node;
+      return node.pane.paneId === targetId ? null : node;
+    }
+    if (node.type === 'preview') {
+      return node.preview.paneId === targetId ? null : node;
     }
 
-    const first = this.removeLeaf(node.first, targetPaneId);
-    const second = this.removeLeaf(node.second, targetPaneId);
+    const first = this.removeNodeById(node.first, targetId);
+    const second = this.removeNodeById(node.second, targetId);
 
     if (!first) return second;
     if (!second) return first;
     return { ...node, first, second };
   }
 
-  private collectPanes(node: LayoutNode): TerminalPane[] {
+  public collectPanes(node: LayoutNode): TerminalPane[] {
     if (node.type === 'leaf') return [node.pane];
+    if (node.type === 'preview') return [];
     return [...this.collectPanes(node.first), ...this.collectPanes(node.second)];
+  }
+
+  public collectPreviews(node: LayoutNode): PreviewPane[] {
+    if (node.type === 'preview') return [node.preview];
+    if (node.type === 'leaf') return [];
+    return [...this.collectPreviews(node.first), ...this.collectPreviews(node.second)];
   }
 
   private renderTabLayout(tab: TabRecord): void {
@@ -534,6 +833,13 @@ export class WorkspaceManager {
       return slot;
     }
 
+    if (node.type === 'preview') {
+      const slot = document.createElement('div');
+      slot.className = 'pane-slot';
+      slot.appendChild(node.preview.element);
+      return slot;
+    }
+
     const wrapper = document.createElement('div');
     wrapper.className = `split-container split-${node.direction}`;
 
@@ -549,6 +855,7 @@ export class WorkspaceManager {
 
     divider.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
+      this.stageEl.classList.add('is-resizing-split');
       const box = wrapper.getBoundingClientRect();
       const panes = this.collectPanes(node);
 
@@ -566,6 +873,7 @@ export class WorkspaceManager {
       };
 
       const onUp = () => {
+        this.stageEl.classList.remove('is-resizing-split');
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         for (const p of panes) {
@@ -662,6 +970,12 @@ export class WorkspaceManager {
     root.setAttribute('aria-selected', 'false');
     root.tabIndex = 0;
 
+    const statusDot = document.createElement('span');
+    statusDot.className = 'tab-status-dot status-idle';
+
+    const agentTag = document.createElement('span');
+    agentTag.className = 'tab-agent-tag hidden';
+
     const title = document.createElement('span');
     title.className = 'tab-title';
 
@@ -720,8 +1034,8 @@ export class WorkspaceManager {
 
     this.bindTabDrag(root, tabId);
 
-    root.append(title, close);
-    return { root, title };
+    root.append(statusDot, agentTag, title, close);
+    return { root, statusDot, agentTag, title };
   }
 
   private startRename(tabId: string): void {

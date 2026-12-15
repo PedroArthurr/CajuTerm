@@ -4,7 +4,7 @@ Um terminal para Windows que eu queria usar todo dia — rápido, bonito e do me
 
 O CajuTerm nasceu de uma vontade simples: ter o PowerShell, o CMD e o WSL num lugar só, com renderização por GPU, abas e splits, mas sem abrir mão de um visual com personalidade. Tem efeito de monitor CRT, cursor que brilha, sons discretos quando uma tarefa longa termina e um dock de comandos prontos para quem passa o dia com agentes de IA no terminal (Claude Code, AGY).
 
-É feito com [Tauri 2](https://tauri.app), [xterm.js](https://xtermjs.org) e ConPTY — o instalador tem menos de 2 MB.
+É feito com [Tauri 2](https://tauri.app), [xterm.js](https://xtermjs.org) e ConPTY — o instalador tem cerca de 2,5 MB.
 
 ![CajuTerm — split vertical com shader CRT e dock de snippets](docs/screenshot.png)
 
@@ -41,6 +41,15 @@ O CajuTerm nasceu de uma vontade simples: ter o PowerShell, o CMD e o WSL num lu
 - Efeitos no cursor (pulso, rastro, partículas) e reações quando uma tarefa termina ou dá erro.
 - CSS customizado para quem quer ir além.
 - Respeita a opção "reduzir movimento" do Windows.
+
+**Vibecoding e agentes de IA**
+- **Mission Control por aba e painel:** detecta agentes em execução (`Claude Code`, `AGY`, `Codex`, `Aider`), progresso `OSC 9;4`, prompts de aprovação (`[y/N]`, `Allow`, `Proceed`) e erros — com indicador vivo na aba e aviso na barra de tarefas quando a janela está em segundo plano.
+- **Print e arquivos direto no prompt:** colar uma imagem (`Ctrl+Shift+V`) salva em `%TEMP%\cajuterm-clips\` e injeta o caminho pronto; arrastar arquivos ou pastas do Explorer insere o caminho formatado (com prefixo `@` automático em painéis de agente).
+- **Prompt Composer (`Ctrl+Shift+Space`):** editor flutuante multilinha com histórico (`Alt+↑/↓`), autocomplete `@arquivo` indexado na pasta atual, ditado por voz (quando suportado) e variáveis `{{clipboard}}`, `{{selection}}`, `{{cwd}}` e `{{branch}}` (também nos snippets).
+- **Pipe entre painéis (`Ctrl+Shift+G`):** envia a seleção ou a saída do último comando (`OSC 133`) direto para o painel do agente; quando um build/server dá erro, um chip `⚡ Enviar erro → Agente` aparece no canto do painel.
+- **Receitas e Git Worktrees (menu `📁`):** presets prontos (`Claude + Shell`, `AGY + Shell`, `Fullstack: Agente + Server + Shell`), salvar o layout atual como receita e criar tarefas isoladas com `git worktree`.
+- **HUD Git na barra inferior:** mostra branch e contagens (`+staged ~modified ?untracked`), cria **Checkpoints** instantâneos sem sujar o histórico, permite **Reverter** com confirmação e abre o **Diff Drawer** para citar ou enviar alterações ao agente.
+- **Preview de `localhost` no split:** detecta URLs `localhost` / `127.0.0.1` na saída do terminal e abre um chip `🌐 Preview :PORT` na barra inferior para visualizar ao lado (Desktop ou Mobile `390px`), com captura de erros do console para enviar ao agente.
 
 **Pequenos confortos**
 - Modo Quake: `` Ctrl+` `` traz o terminal de qualquer lugar.
@@ -106,6 +115,8 @@ Todos podem ser trocados em **Configurações → Atalhos**. Eles funcionam pela
 | Modo Quake (global) | `` Ctrl+` `` |
 | Zoom da fonte | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | Prompt anterior / próximo | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` |
+| Prompt Composer | `Ctrl+Shift+Space` |
+| Enviar saída/seleção para o agente | `Ctrl+Shift+G` |
 | Quebra de linha sem enviar | `Shift+Enter` |
 
 ---
@@ -134,10 +145,11 @@ Dá para editar à mão — o CajuTerm recarrega sozinho quando o arquivo muda. 
 src/
 ├── terminal/   # painéis xterm.js, workspace (abas e splits), ponte com o PTY
 ├── fx/         # shader CRT, efeitos de cursor, sons
+├── vibe/       # monitor de agentes, composer, pipe, receitas, Git HUD, preview localhost
 ├── ui/         # configurações, paleta, modais
 └── styles/
 src-tauri/
-└── src/        # ConPTY (portable-pty), comandos, configuração, janela
+└── src/        # ConPTY (portable-pty), comandos, configuração, Git/worktree/arquivos, janela
 ```
 
 - A saída de cada terminal chega por um canal próprio do Tauri, em lotes de poucos milissegundos, com fila limitada — rodar `yes` não enche a memória.

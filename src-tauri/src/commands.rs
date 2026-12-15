@@ -6,7 +6,7 @@ use base64::Engine;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, UserAttentionType, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::config::{AppSettings, ConfigBundle, ConfigState, ThemeConfig, MAX_FONT_BYTES};
@@ -86,6 +86,32 @@ pub async fn pty_kill(pty: State<'_, Arc<PtyManager>>, id: u32) -> Result<(), St
 pub async fn pty_has_child(pty: State<'_, Arc<PtyManager>>, id: u32) -> Result<bool, String> {
     let pty = Arc::clone(pty.inner());
     run_blocking(move || pty.has_child_process(id)).await
+}
+
+#[tauri::command]
+pub async fn pty_child_processes(
+    pty: State<'_, Arc<PtyManager>>,
+    id: u32,
+) -> Result<Vec<String>, String> {
+    let pty = Arc::clone(pty.inner());
+    run_blocking(move || pty.child_processes(id)).await
+}
+
+#[tauri::command]
+pub fn request_user_attention(app: AppHandle, urgent: bool) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    if window.is_focused().unwrap_or(true) {
+        return Ok(());
+    }
+    let kind = if urgent {
+        UserAttentionType::Critical
+    } else {
+        UserAttentionType::Informational
+    };
+    let _ = window.request_user_attention(Some(kind));
+    Ok(())
 }
 
 #[tauri::command]

@@ -116,6 +116,42 @@ export interface ProfileConfig {
   shortcut: string;
 }
 
+export type PaneRole = 'agent' | 'server' | 'shell';
+
+export interface VibeConfig {
+  agentBadges: boolean;
+  notifyOnAgentDone: boolean;
+  notifyOnApproval: boolean;
+  dropPrefixAtForAgents: boolean;
+  gitHudEnabled: boolean;
+  detectLocalhostPreview: boolean;
+}
+
+export type RecipeNode =
+  | {
+      type: 'leaf';
+      profileId?: string;
+      command?: string;
+      role?: PaneRole;
+      title?: string;
+    }
+  | {
+      type: 'split';
+      direction: 'vertical' | 'horizontal';
+      ratio?: number;
+      first: RecipeNode;
+      second: RecipeNode;
+    };
+
+export interface WorkspaceRecipe {
+  id: string;
+  name: string;
+  cwd: string;
+  layout: RecipeNode;
+  autoWorktree?: boolean;
+  worktreeBaseBranch?: string;
+}
+
 export interface KeybindingsConfig {
   newTab: string;
   closeTab: string;
@@ -133,6 +169,8 @@ export interface KeybindingsConfig {
   openSettings: string;
   toggleAlwaysOnTop: string;
   quakeGlobal: string;
+  promptComposer: string;
+  sendToAgent: string;
 }
 
 export interface AppSettings {
@@ -163,6 +201,8 @@ export interface AppSettings {
   customSnippets: SnippetItem[];
   profiles: ProfileConfig[];
   keybindings: KeybindingsConfig;
+  vibe: VibeConfig;
+  recipes: WorkspaceRecipe[];
 }
 
 export interface FontAsset {

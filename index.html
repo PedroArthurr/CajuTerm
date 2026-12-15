@@ -104,7 +104,10 @@
         <span id="status-fps" class="status-pill">60 FPS</span>
         <span id="status-effects" class="status-pill status-glow">FX ON</span>
         <span class="status-spacer"></span>
+        <span id="status-git" class="status-git-pill hidden"></span>
+        <button type="button" id="status-preview-chip" class="status-preview-chip hidden"></button>
         <div class="statusbar-actions">
+          <button type="button" id="btn-composer" class="tb-btn sb-btn" title="Prompt Composer (Ctrl+Shift+Space)" aria-label="Prompt Composer">✎</button>
           <div class="paths-dropdown-wrap">
             <button type="button" id="btn-paths-menu" class="tb-btn sb-btn" aria-haspopup="true" aria-expanded="false" title="Atalhos de Pastas (Paths)" aria-label="Atalhos de Pastas">📁</button>
             <div id="paths-dropdown" class="paths-dropdown hidden"></div>
@@ -130,7 +133,9 @@
       </footer>
     </div>
 
-    <!-- Modal de Configurações, Paleta de Comandos e Confirmação -->
+    <!-- Modal de Configurações, Paleta de Comandos, Composer, Drawers e Confirmação -->
+    <div id="composer-root"></div>
+    <div id="vibe-drawer-root"></div>
     <div id="settings-root"></div>
     <div id="palette-root"></div>
     <div id="confirm-root"></div>
